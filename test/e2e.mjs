@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Tests run inside T3 Code / Antigravity shells must not inherit the host session's thread id.
@@ -1157,7 +1157,8 @@ try {
     fs.mkdirSync(t3Dir, { recursive: true });
     const t3StateFile = path.join(t3Dir, 'threads.json');
     const t3WakesFile = path.join(t3Dir, 'wakes.jsonl');
-    const mockT3 = path.join(t3Dir, 't3');
+    const mockT3Script = path.join(t3Dir, process.platform === 'win32' ? 't3-mock.cjs' : 't3');
+    const mockT3 = process.platform === 'win32' ? path.join(t3Dir, 't3.cmd') : mockT3Script;
     const t3Thread = crypto.randomUUID();
     const t3AgyThread = crypto.randomUUID();
     const t3ClaudeThread = crypto.randomUUID();
@@ -1170,7 +1171,7 @@ try {
       [t3IdleThread]: { threadId: t3IdleThread, status: 'completed', runCount: 3, pendingRequestCount: 0, waitingForInput: false, archived: false, settled: false, snoozed: false },
     };
     writeT3State(t3State);
-    fs.writeFileSync(mockT3, `#!/usr/bin/env node
+    fs.writeFileSync(mockT3Script, `#!/usr/bin/env node
 const fs = require('node:fs');
 const [,, sub, act, id, ...rest] = process.argv;
 const state = JSON.parse(fs.readFileSync(${JSON.stringify(t3StateFile)}, 'utf8'));
@@ -1188,6 +1189,9 @@ if (sub === 'thread' && act === 'send') {
 }
 process.exit(2);
 `, { mode: 0o755 });
+    if (process.platform === 'win32') {
+      fs.writeFileSync(mockT3, `@echo off\r\n"${process.execPath}" "${mockT3Script}" %*\r\n`);
+    }
 
     const envT3 = {
       ...envT3Base,
@@ -1243,8 +1247,10 @@ process.exit(2);
     writeT3State(t3State);
     const wokeLine = await until(() => fs.existsSync(t3WakesFile) && fs.readFileSync(t3WakesFile, 'utf8').trim(), 10_000);
     const wokeObj = wokeLine ? JSON.parse(wokeLine.split('\n')[0]) : null;
-    const t3ListenerLog = fs.existsSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'listener.log'))
-      ? fs.readFileSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'listener.log'), 'utf8') : '';
+    // The daemon logs the wake after its follow-up hub call returns: wait for it (a round trip on a remote hub).
+    const readT3Log = () => (fs.existsSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'listener.log'))
+      ? fs.readFileSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'listener.log'), 'utf8') : '');
+    const t3ListenerLog = (await until(() => readT3Log().includes('t3-daemon: woke T3 thread') && readT3Log(), 10_000)) || readT3Log();
     check('T3 daemon: wakes idle thread via `t3 thread send` with fixed notice, stripped env, and logs to listener.log',
       wokeObj?.id === t3Thread && wokeObj.msg.includes('check_inbox') && !wokeObj.msg.includes(`secret-peer-msg-${RUN}`) &&
       !wokeObj.leakedThreadId && t3ListenerLog.includes('t3-daemon: woke T3 thread') &&
@@ -1403,10 +1409,37 @@ process.exit(2);
     check('install.mjs --t3: registers and removes agent-bridge in T3 settings.json cleanly',
       instRes.status === 0 && afterInst.theme === 'dark' && afterInst.mcpServers?.other?.enabled &&
       afterInst.mcpServers?.['agent-bridge']?.enabled === true &&
-      afterInst.mcpServers?.['agent-bridge']?.transport?.args?.[0]?.endsWith('client/mcp.mjs') &&
+      /client[\\/]mcp\.mjs$/.test(afterInst.mcpServers?.['agent-bridge']?.transport?.args?.[0] || '') &&
       statusRes.stdout.includes('T3 Code MCP: enabled') &&
       uninstRes.status === 0 && !afterUninst.mcpServers?.['agent-bridge'] && afterUninst.mcpServers?.other?.enabled,
       JSON.stringify({ inst: instRes.status, uninst: uninstRes.status, afterInst, afterUninst, status: statusRes.stdout }));
+
+    // 12. Windows t3.cmd desktop launcher unwraps directly to Electron + bin.mjs (no cmd.exe / EINVAL).
+    const { resolveT3Command, findT3Cli } = await import(pathToFileURL(path.join(ROOT, 'plugin', 'client', 't3.mjs')).href);
+    const winT3Bin = path.join(TMP, `win-t3-${RUN}`, 'bin');
+    fs.mkdirSync(winT3Bin, { recursive: true });
+    const fakeCmd = path.join(winT3Bin, 't3.cmd');
+    fs.writeFileSync(fakeCmd, [
+      '@echo off',
+      'setlocal EnableExtensions DisableDelayedExpansion',
+      'set "T3CODE_CLI_PATH=C:\\Users\\msmit\\.t3\\bin\\t3.cmd"',
+      'if not defined T3CODE_HOME set "T3CODE_HOME=C:\\Users\\msmit\\.t3"',
+      'set "ELECTRON_RUN_AS_NODE=1"',
+      'set "T3CODE_DESKTOP_CLI_LAUNCHER=1"',
+      ':run',
+      '"C:\\Users\\msmit\\AppData\\Local\\Programs\\t3code\\T3 Code (Beta).exe" "C:\\Users\\msmit\\AppData\\Local\\Programs\\t3code\\resources\\server.asar\\apps\\server\\dist\\bin.mjs" %*',
+    ].join('\r\n'));
+    const foundWinCli = findT3Cli({ T3CODE_HOME: path.join(TMP, `win-t3-${RUN}`) }, 'win32');
+    const unwrapped = resolveT3Command(fakeCmd, ['thread', 'show', 'abc', '--json'], { T3CODE_HOME: 'D:\\custom-t3' }, 'win32', () => true);
+    check('T3 Windows CLI: findT3Cli finds t3.cmd and resolveT3Command unwraps Electron launcher cleanly',
+      foundWinCli === fakeCmd &&
+      unwrapped.file.endsWith('T3 Code (Beta).exe') &&
+      unwrapped.args[0].endsWith('bin.mjs') &&
+      unwrapped.args.slice(1).join(' ') === 'thread show abc --json' &&
+      unwrapped.env.ELECTRON_RUN_AS_NODE === '1' &&
+      unwrapped.env.T3CODE_DESKTOP_CLI_LAUNCHER === '1' &&
+      unwrapped.env.T3CODE_HOME === 'D:\\custom-t3',
+      JSON.stringify({ foundWinCli, unwrapped }));
 
     await admin('POST', '/peers/purge', { names: [t3Name, `t3codex-${RUN}`, `fresh-fallback-${RUN}`, `t3agy-${RUN}`, `t3claude-${RUN}`, `t3idle-${RUN}`, `t3idle-fallback-${RUN}`] });
     await admin('POST', '/devices/revoke', { name: `t3mac-${RUN}` });

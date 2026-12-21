@@ -17,7 +17,7 @@ import { HOME, loadConfig, localAdminToken, createApi, processAlive } from './li
 import {
   T3_WAKE_NOTICE, t3ThreadsDir, t3ThreadFile, t3WokeFile, t3DaemonLockFile, t3DaemonLogFile,
   readT3ThreadRecord, writeT3ThreadRecord, removeT3ThreadRecord, markT3Woke, t3ServerAlive, showT3Thread, sendT3Thread,
-  isRetiredThread, isWaitingForHuman, isBusyThread, readDaemonLock, daemonScriptMtime,
+  isRetiredThread, isWaitingForHuman, isBusyThread, readDaemonLock, daemonScriptMtime, sameScript,
 } from './t3.mjs';
 
 const SCRIPT = fileURLToPath(import.meta.url);
@@ -65,7 +65,7 @@ function claimLock() {
       prev = readDaemonLock();
     }
     if (prev?.pid && prev.pid !== process.pid && processAlive(prev.pid)) {
-      if (prev.script === SCRIPT && prev.mtime === MTIME) {
+      if (sameScript(prev.script, SCRIPT) && prev.mtime === MTIME) {
         // Another identical daemon already holds the exclusive lock.
         return false;
       }

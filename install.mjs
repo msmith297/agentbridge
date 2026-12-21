@@ -262,8 +262,8 @@ function configureT3(remove = false) {
       enabled: true,
       transport: {
         type: 'stdio',
-        command: NODE,
-        args: [MCP_SCRIPT],
+        command: process.execPath,
+        args: [path.join(APP, 'client', 'mcp.mjs')],
         env: [{ name: 'AGENT_BRIDGE_LISTEN', value: 'always', sensitive: false }],
       },
     };

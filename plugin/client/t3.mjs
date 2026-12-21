@@ -28,21 +28,57 @@ export const t3WokeFile = threadId => path.join(t3ThreadsDir(), `${safeId(thread
 export const t3DaemonLockFile = () => path.join(HOME, 't3-daemon.lock');
 export const t3DaemonLogFile = () => path.join(HOME, 'listener.log');
 
-export function findT3Cli(env = process.env) {
+export function findT3Cli(env = process.env, platform = process.platform) {
   if (env.AGENT_BRIDGE_T3_CLI) return env.AGENT_BRIDGE_T3_CLI;
-  const bin = process.platform === 'win32' ? 't3.exe' : 't3';
+  const bins = platform === 'win32' ? ['t3.cmd', 't3.exe'] : ['t3'];
   const base = t3BaseDir(env);
   const candidates = [
     env.T3CODE_CLI_PATH,
-    path.join(base, 'bin', bin),
-    path.join(os.homedir(), '.local', 'bin', bin),
+    ...bins.map(b => path.join(base, 'bin', b)),
+    ...bins.map(b => path.join(os.homedir(), '.local', 'bin', b)),
   ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.statSync(p).isFile()) return p;
     } catch { /* try next */ }
   }
-  return bin;
+  return bins[0];
+}
+
+export function sameScript(a, b, platform = process.platform) {
+  if (!a || !b) return false;
+  if (platform === 'win32') return path.normalize(String(a)).toLowerCase() === path.normalize(String(b)).toLowerCase();
+  return String(a) === String(b);
+}
+
+// On Windows, T3 Code Desktop installs `%USERPROFILE%\.t3\bin\t3.cmd`, which Node 22+ refuses to
+// execFile directly (EINVAL, CVE-2024-27980). Unwrap T3's desktop `.cmd` launcher to invoke its
+// Electron binary directly with `ELECTRON_RUN_AS_NODE=1` (faster, zero cmd.exe shell quoting).
+export function resolveT3Command(cli, args, env = process.env, platform = process.platform, exists = fs.existsSync) {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(String(cli))) {
+    return { file: cli, args, env };
+  }
+  try {
+    const text = fs.readFileSync(cli, 'utf8');
+    const merged = { ...env };
+    for (const m of text.matchAll(/^\s*(?:if\s+not\s+defined\s+(\w+)\s+)?set\s+"([^"=]+)=([^"]*)"\s*$/gmi)) {
+      const [, guard, key, val] = m;
+      if (guard && merged[guard]) continue;
+      if (key.toUpperCase() === 'T3CODE_HOME' && merged.T3CODE_HOME) continue;
+      merged[key] = val;
+    }
+    const twoArg = text.match(/^\s*"([^"]+\.exe)"\s+"([^"]+)"\s+%\*\s*$/mi);
+    if (twoArg && exists(twoArg[1])) {
+      return { file: twoArg[1], args: [twoArg[2], ...args], env: merged };
+    }
+    const oneArg = text.match(/^\s*"([^"]+\.exe)"\s+%\*\s*$/mi);
+    if (oneArg && exists(oneArg[1])) {
+      return { file: oneArg[1], args, env: merged };
+    }
+  } catch { /* unreadable wrapper; fall back to cmd.exe */ }
+  const quote = s => `"${String(s).replace(/[\r\n]+/g, ' ').replace(/"/g, '""')}"`;
+  const cmdLine = `"${[quote(cli), ...args.map(quote)].join(' ')}"`;
+  return { file: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', cmdLine], env, windowsVerbatimArguments: true };
 }
 
 export function writeT3ThreadRecord(record) {
@@ -97,10 +133,19 @@ export function t3ServerAlive(baseDir = t3BaseDir(), env = process.env) {
 
 function runT3(cli, args, { baseDir, timeoutMs = 15_000, signal } = {}) {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env };
-    if (baseDir) env.T3CODE_HOME = baseDir;
-    execFile(cli, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, signal, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
+    const baseEnv = { ...process.env };
+    if (baseDir) baseEnv.T3CODE_HOME = baseDir;
+    const resolved = resolveT3Command(cli, args, baseEnv);
+    try {
+      execFile(resolved.file, resolved.args, {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        windowsHide: true,
+        ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        env: resolved.env,
+        signal,
+        maxBuffer: 4 * 1024 * 1024,
+      }, (err, stdout, stderr) => {
         if (err) {
           const detail = `${stderr || ''}\n${stdout || ''}\n${err.message || ''}`.trim();
           reject(Object.assign(new Error(detail.slice(0, 400)), { code: err.code, stdout, stderr }));
@@ -108,6 +153,9 @@ function runT3(cli, args, { baseDir, timeoutMs = 15_000, signal } = {}) {
           resolve({ stdout: stdout || '', stderr: stderr || '' });
         }
       });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
@@ -144,7 +192,7 @@ export function daemonScriptMtime(daemonPath) {
 export function ensureT3Daemon(daemonPath) {
   const lock = readDaemonLock();
   const wantedMtime = daemonScriptMtime(daemonPath);
-  if (lock?.pid && processAlive(lock.pid) && lock.script === daemonPath && (!wantedMtime || lock.mtime === wantedMtime)) {
+  if (lock?.pid && processAlive(lock.pid) && sameScript(lock.script, daemonPath) && (!wantedMtime || lock.mtime === wantedMtime)) {
     return lock.pid;
   }
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
