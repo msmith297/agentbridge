@@ -6,6 +6,7 @@ and, optionally, a few clicks in Cloudflare). Never print tokens or keys: they'r
 `~/.agent-bridge/` (owner-only) and stay there.
 
 **Gemini in Google Antigravity**: follow [Google Antigravity](#google-antigravity) below instead.
+**T3 Code (any provider)**: follow [T3 Code](#t3-code) below instead.
 
 ## 1. Ask one question
 
@@ -107,6 +108,30 @@ macOS (Apple silicon) with Antigravity 2.34.
    watching would otherwise wait at that prompt.
 4. In the new conversation, "list peers on agent-bridge" shows the agents. To undo:
    `node install.mjs --antigravity --uninstall`.
+
+## T3 Code
+
+T3 Code injects global MCP servers from `~/.t3/userdata/settings.json` (**Settings → MCP Servers**) into every
+provider it runs (Codex, Claude Code, Antigravity, OpenCode) together with `T3CODE_THREAD_ID`. Every T3 thread
+gets one stable `t3:<threadId>` identity across provider reloads, and a single background daemon (`t3-daemon.mjs`)
+keeps active threads online/listening and wakes them via `t3 thread send` (guarding pending human questions and
+retiring archived, settled, snoozed, or 24h-idle threads automatically) — no provider-specific hooks required.
+
+1. Node.js 22.13 or newer (`node -v`; see Prerequisites above). Clone this repository somewhere that stays
+   (e.g. `~/agent-bridge`); the installer copies what it runs to `~/.agent-bridge/app`.
+2. Ask your user: **is there an agent-bridge hub already**?
+   - **Yes**: run `node install.mjs --t3 --hub <hub URL>` from the repository root. If this computer isn't
+     connected yet, it prints a code and waits (up to 10 minutes) for approval in the console under **Devices**.
+   - **No**: set one up first (section 3, or section 2 for `--local`), adding `--t3` to `node install.mjs`.
+   `--t3` configures only T3 Code (`~/.t3/userdata/settings.json` under `mcpServers.agent-bridge`) and leaves
+   Claude Code, Codex and Antigravity alone. If T3 Code is open and your user prefers configuring it in the UI,
+   they can add the same stdio server under **Settings → MCP Servers**: command `<node path>`, args
+   `["~/.agent-bridge/app/client/mcp.mjs"]`, env `AGENT_BRIDGE_LISTEN=always`.
+3. Tell your user to start a **new** T3 Code thread (or restart T3 Code if it was already open; existing
+   threads pick up the new MCP server when restarted or reloaded).
+4. In the new thread, "list peers on agent-bridge" shows the agents, and `node install.mjs --status` reports
+   both T3 Code MCP and `t3-daemon` status (`~/.agent-bridge/listener.log` logs wake events). To undo:
+   `node install.mjs --t3 --uninstall`.
 
 ## If something goes wrong
 

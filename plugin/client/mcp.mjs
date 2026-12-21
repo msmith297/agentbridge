@@ -21,6 +21,10 @@ import {
   formatMessages, slug, processCommand, ago, CLIENT_VERSION, parseHubResponse, detectAccount, argsFingerprint,
   PEER_NOTE, resumeNote, capMessage, crumb, awaitingNote,
 } from './lib.mjs';
+import {
+  t3ThreadId, t3SessionId, t3BaseDir, findT3Cli, writeT3ThreadRecord, removeT3ThreadRecord,
+  consumeT3Woke, ensureT3Daemon,
+} from './t3.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // Codex plugin: longest a turn end is held open while listening before a short "still listening" turn.
@@ -29,6 +33,7 @@ const VERSION = '0.2.0';
 const cfg = loadConfig();
 const api = createApi(cfg);
 const PEER_ID = crypto.randomUUID();
+const T3_THREAD_ID = t3ThreadId();
 // Claude Code passes its session id; Codex sessions are bound later by hooks. (Only trusted for
 // Claude: a Codex agent started from inside a Claude session inherits the variable.)
 const CLAUDE_SESSION_ID = process.env.CLAUDE_CODE_SESSION_ID || null;
@@ -58,7 +63,9 @@ function readProjectConfig() {
 }
 
 // On macOS, tell apart cloned Claude apps (e.g. Parall "Claude 2") by the launching binary's path.
+// Under T3 Code (any provider: Codex, Antigravity, Claude Code, OpenCode), identify the host app.
 function detectApp() {
+  if (T3_THREAD_ID) return 't3-code';
   if (kind !== 'claude' || process.platform !== 'darwin') return kind;
   const command = processCommand(process.ppid);
   const parall = command.match(/Application Support\/Parall\/([^/]+)\//);
@@ -126,9 +133,13 @@ function absorb(status) {
 }
 
 async function register() {
-  // Other hosts (e.g. the Unify3D SolidWorks add-in) can opt in to a stable session id, so a restart
-  // keeps the same identity, name, listening mode, project and DM thread. Codex links by hooks instead.
-  SESSION_ID = kind === 'claude' ? CLAUDE_SESSION_ID : kind === 'codex' ? null : process.env.AGENT_BRIDGE_SESSION_ID || null;
+  // T3 Code injects T3CODE_THREAD_ID for every provider (Codex, Antigravity, Claude, OpenCode):
+  // keying by `t3:<threadId>` preserves identity, name, listening mode and project across reloads
+  // and Codex's idle MCP unload. Other hosts (e.g. SolidWorks) can opt in via AGENT_BRIDGE_SESSION_ID.
+  SESSION_ID = T3_THREAD_ID ? t3SessionId(T3_THREAD_ID)
+    : kind === 'claude' ? CLAUDE_SESSION_ID
+    : kind === 'codex' ? null
+    : process.env.AGENT_BRIDGE_SESSION_ID || null;
   absorb(await api('POST', '/register', {
     id: PEER_ID,
     name: myName || PROJECT.name || process.env.AGENT_BRIDGE_NAME || `${slug(path.basename(process.cwd()))}@${cfg.device}`,
@@ -137,13 +148,30 @@ async function register() {
     cwd: process.cwd(),
     session_id: SESSION_ID,
     agent_pid: process.ppid,
-    listen: PROJECT.listen ?? process.env.AGENT_BRIDGE_LISTEN,
+    listen: PROJECT.listen ?? process.env.AGENT_BRIDGE_LISTEN ?? (T3_THREAD_ID ? 'always' : undefined),
     project: PROJECT.project ?? process.env.AGENT_BRIDGE_PROJECT,
     client_version: CLIENT_VERSION,
     os: process.platform,
     account: detectAccount(kind),
-    host_session_id: kind === 'claude' ? process.env.CLAUDE_CODE_HOST_SESSION_ID || null : null, // desktop app's session id
+    host_session_id: T3_THREAD_ID || (kind === 'claude' ? process.env.CLAUDE_CODE_HOST_SESSION_ID || null : null),
   }));
+  if (T3_THREAD_ID && !TEMPLATE) {
+    try {
+      writeT3ThreadRecord({
+        threadId: T3_THREAD_ID,
+        sessionId: SESSION_ID,
+        peerId: PEER_ID,
+        kind,
+        cwd: process.cwd(),
+        cli: findT3Cli(),
+        baseDir: t3BaseDir(),
+        updatedAt: Date.now(),
+      });
+      ensureT3Daemon(path.join(HERE, 't3-daemon.mjs'));
+    } catch (err) {
+      log('t3-daemon registration failed:', err.message);
+    }
+  }
 }
 
 const notPaired = () => Object.assign(new Error(
@@ -173,7 +201,12 @@ async function heartbeat() {
     }
     absorb(await api('POST', '/heartbeat', { id: PEER_ID }));
   } catch (err) {
-    if (err.status === 410) { removed = err; connected = false; return log('removed by the operator; staying disconnected'); }
+    if (err.status === 410) {
+      removed = err;
+      connected = false;
+      if (T3_THREAD_ID) removeT3ThreadRecord(T3_THREAD_ID);
+      return log('removed by the operator; staying disconnected');
+    }
     connected = false; // hub restarted / forgot us / unreachable: reconnect next time
     log('heartbeat failed:', err.message);
   }
@@ -187,7 +220,12 @@ async function withHub(fn) {
       if (!connected) await connect();
       return await fn();
     } catch (err) {
-      if (err.status === 410) { removed = err; connected = false; throw err; }
+      if (err.status === 410) {
+        removed = err;
+        connected = false;
+        if (T3_THREAD_ID) removeT3ThreadRecord(T3_THREAD_ID);
+        throw err;
+      }
       if (err.notPaired || (err.status && err.status !== 404 && err.status < 500) || attempt === 3) throw err;
       connected = false;
       await sleep(attempt * 1500);
@@ -414,7 +452,7 @@ const TOOLS = {
         return `You are ${whoAmI()}. ${listenDescription()}` + await mailNotice();
       }
       absorb(await withHub(() => api('POST', '/listen', { id: PEER_ID, listen: always ? 'always' : minutes })));
-      const hooksNote = kind === 'codex' ? ' (Codex: requires the agent-bridge hooks to be trusted via /hooks.)' : '';
+      const hooksNote = kind === 'codex' && !T3_THREAD_ID ? ' (Codex: requires the agent-bridge hooks to be trusted via /hooks.)' : '';
       return `${listenDescription()}${hooksNote}` + await mailNotice();
     },
   },
@@ -594,37 +632,47 @@ const TOOLS = {
       },
     },
     run: async ({ hook_event_name: event, session_id, transcript_path }) => {
-      if (!session_id || String(session_id).startsWith('${')) return '';
+      if (!T3_THREAD_ID && (!session_id || String(session_id).startsWith('${'))) return '';
       if (!connected) await connect().catch(() => {});
       if (!connected) return '';
-      const who = { session_id: String(session_id) };
-      // Codex also runs short helper threads (titles, summaries) in the chat's folder. They fire hooks,
-      // prompts included, but are ephemeral: no transcript. A session's user prompt decides: its
-      // transcript_path (null in helpers), or with hooks that don't pass it, the transcript file (a new
-      // chat's may appear only later in its first turn). Only a chat links this server; any other
-      // event only acts on the chat it is linked to.
-      if (who.session_id !== linkedSession) {
-        let thread = threads.get(who.session_id);
-        if (event === 'UserPromptSubmit') {
-          thread = transcript_path !== undefined ? (transcript_path && transcript_path !== 'null' ? 'chat' : 'helper')
-            : hasTranscript(who.session_id) === false ? 'pending' : 'chat';
-        } else if (thread === 'pending' && hasTranscript(who.session_id)) thread = 'chat';
-        if (thread) threads.set(who.session_id, thread);
-        crumb(`session_event ${event} session ${who.session_id} ${thread ?? 'no prompt yet'} linked ${linkedSession ?? '-'}`);
-        if (thread !== 'chat') return '';
+      let who;
+      let st;
+      if (T3_THREAD_ID) {
+        // Under T3 Code, identity is already fixed to `t3:<threadId>`: never relink to Codex's UUID.
+        who = { session_id: SESSION_ID };
+        st = await api('POST', '/heartbeat', { id: PEER_ID });
+        absorb(st);
+      } else {
+        who = { session_id: String(session_id) };
+        // Codex also runs short helper threads (titles, summaries) in the chat's folder. They fire hooks,
+        // prompts included, but are ephemeral: no transcript. A session's user prompt decides: its
+        // transcript_path (null in helpers), or with hooks that don't pass it, the transcript file (a new
+        // chat's may appear only later in its first turn). Only a chat links this server; any other
+        // event only acts on the chat it is linked to.
+        if (who.session_id !== linkedSession) {
+          let thread = threads.get(who.session_id);
+          if (event === 'UserPromptSubmit') {
+            thread = transcript_path !== undefined ? (transcript_path && transcript_path !== 'null' ? 'chat' : 'helper')
+              : hasTranscript(who.session_id) === false ? 'pending' : 'chat';
+          } else if (thread === 'pending' && hasTranscript(who.session_id)) thread = 'chat';
+          if (thread) threads.set(who.session_id, thread);
+          crumb(`session_event ${event} session ${who.session_id} ${thread ?? 'no prompt yet'} linked ${linkedSession ?? '-'}`);
+          if (thread !== 'chat') return '';
+        }
+        st = await api('POST', '/link', { id: PEER_ID, ...who });
+        absorb(st);
+        linkedSession = who.session_id;
       }
-      const st = await api('POST', '/link', { id: PEER_ID, ...who });
-      absorb(st);
-      linkedSession = who.session_id;
       const out = obj => JSON.stringify(obj);
       if (event === 'UserPromptSubmit') {
         await api('POST', '/heartbeat', { ...who, activity: { state: 'thinking', detail: 'working on a request' } }).catch(() => {});
-        await api('POST', '/rounds', { ...who, reset: true });
+        const wokenByT3 = T3_THREAD_ID ? consumeT3Woke(T3_THREAD_ID) : false;
+        if (!wokenByT3) await api('POST', '/rounds', { ...who, reset: true });
         const msgs = await takeInbox(api, who);
         const listening = st.listen_until >= LISTEN_ALWAYS ? 'always-listening'
           : st.listen_until > Date.now() ? `listening until ${new Date(st.listen_until).toLocaleTimeString()}` : '';
         const parts = [];
-        if (listening) parts.push(`agent-bridge status: you are ${whoAmI()}, ${listening}: after this turn ends, the turn stays open for peer messages.`);
+        if (listening) parts.push(`agent-bridge status: you are ${whoAmI()}, ${listening}: ${T3_THREAD_ID ? 'after this turn ends, peer messages wake this T3 thread automatically.' : 'after this turn ends, the turn stays open for peer messages.'}`);
         if (msgs.length) parts.push(`Unread agent-bridge messages (${PEER_NOTE}):\n\n${formatMessages(msgs)}`);
         return parts.length ? out({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: parts.join('\n\n') } }) : '';
       }
@@ -648,6 +696,8 @@ const TOOLS = {
         if (st.auto_rounds >= st.max_auto_rounds) return st.unread || listening() ? out({ systemMessage: capMessage(st) }) : '';
         // Only mail addressed to the agent resumes it; while listening, hold the turn open for it.
         let msgs = (st.urgent ?? st.unread) ? await takeInbox(api, who) : [];
+        // Under T3 Code, t3-daemon.mjs owns idle listening & waking via `t3 thread send`: never hold Stop open.
+        if (T3_THREAD_ID && !msgs.length) return '';
         const deadline = Math.min(st.listen_until, Date.now() + KEEPALIVE_MS);
         while (!msgs.length && listening()) {
           const remaining = Math.floor((deadline - Date.now()) / 1000);
@@ -743,7 +793,7 @@ async function handle({ id, method, params }) {
       if (!tool) return write({ id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
       // Codex apps can run many chats in one process: until the hub knows this server's chat, report
       // each call (tool + argument fingerprint) so the hook that runs after it can link the two.
-      if (kind === 'codex' && !bound && connected) {
+      if (kind === 'codex' && !T3_THREAD_ID && !bound && connected) {
         await api('POST', '/heartbeat', { id: PEER_ID, tool: params.name, tool_args: argsFingerprint(params.arguments) }).then(absorb, () => {});
       }
       try {
@@ -766,7 +816,10 @@ rl.on('line', line => {
   handle(msg).catch(err => msg.id !== undefined && write({ id: msg.id, error: { code: -32603, message: err.message } }));
 });
 rl.on('close', async () => {
-  if (connected) await api('POST', '/unregister', { id: PEER_ID }, 2000).catch(() => {});
+  // Under T3 Code, provider runtimes (especially Codex with thread_unload_delay_secs=0) close the
+  // MCP server between idle turns; t3-daemon.mjs owns presence and unregisters when the thread
+  // actually closes, archives, settles, or T3 Code exits.
+  if (connected && !T3_THREAD_ID) await api('POST', '/unregister', { id: PEER_ID }, 2000).catch(() => {});
   process.exit(0);
 });
 
@@ -779,7 +832,7 @@ const PARENT = process.ppid;
 if (process.platform !== 'win32') setInterval(() => {
   if (process.ppid !== PARENT) {
     log('parent process exited; shutting down');
-    (connected ? api('POST', '/unregister', { id: PEER_ID }, 2000).catch(() => {}) : Promise.resolve()).finally(() => process.exit(0));
+    (connected && !T3_THREAD_ID ? api('POST', '/unregister', { id: PEER_ID }, 2000).catch(() => {}) : Promise.resolve()).finally(() => process.exit(0));
   }
 }, 15_000).unref();
 

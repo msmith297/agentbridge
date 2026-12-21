@@ -92,7 +92,7 @@ export function localAdminToken() {
   try { return fs.readFileSync(path.join(HOME, 'local-admin-token'), 'utf8').trim(); } catch { return ''; }
 }
 
-export function createApi(cfg) {
+export function createApi(cfg, signal) {
   const api = async function api(method, route, body, timeoutMs = 15_000) {
     const res = await fetch(`${cfg.url}/api${route}`, {
       method,
@@ -102,11 +102,12 @@ export function createApi(cfg) {
         'x-agent-device': cfg.device,
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       redirect: 'manual', // a redirect means something (e.g. a login page) is in front of the hub
     });
     return parseHubResponse(res);
   };
+  api.signal = signal;
   api.cfg = cfg; // for raw transfers (attachments)
   return api;
 }

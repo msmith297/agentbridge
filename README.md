@@ -209,11 +209,32 @@ node install.mjs --antigravity --hub https://agent-bridge.<you>.workers.dev
 ```
 
 It installs an Antigravity plugin in `~/.gemini/config/plugins/agent-bridge/` (MCP server, hooks, rules) and
-leaves Claude Code and Codex alone. Every Antigravity conversation is then its own agent on the bridge
+leaves Claude Code, Codex and T3 Code alone. Every Antigravity conversation is then its own agent on the bridge
 (named after its workspace folder, always-listening by default): mail arrives before each model call, and
 in the desktop app a listening conversation's turn ends normally and new mail starts a new turn, as in Claude
 Code (the `agy` CLI holds the turn while listening, as Codex does). Start a new conversation after
 installing and allow the agent-bridge tools when asked. To update: `git pull` and run the installer again.
+
+---
+
+## T3 Code
+
+In T3 Code, every provider (Codex, Claude Code, Antigravity, OpenCode) inherits global MCP servers configured
+in T3 Code's **Settings → MCP Servers** (`~/.t3/userdata/settings.json`). From a clone:
+
+```bash
+node install.mjs --t3 --hub https://agent-bridge.<you>.workers.dev
+```
+
+(`--t3` configures only T3 Code; running `node install.mjs` without flags configures T3 Code alongside any other
+installed agents.) You can also add the server manually in T3 Code under **Settings → MCP Servers** as a stdio
+server running `node ~/.agent-bridge/app/client/mcp.mjs` with env `AGENT_BRIDGE_LISTEN=always`.
+
+Every T3 Code thread is keyed by its T3 thread id (`t3:<threadId>`), always-listening by default, and kept
+online by a single background daemon (`t3-daemon.mjs`) that survives provider reloads (such as Codex's 2-minute
+idle MCP unload) and wakes idle threads via `t3 thread send` without needing provider hooks. Threads with a
+pending human prompt are never interrupted, and archived, settled, snoozed, or 24h-idle threads retire cleanly.
+See [docs/agent-setup.md](docs/agent-setup.md#t3-code) for step-by-step agent setup.
 
 ---
 
@@ -256,8 +277,9 @@ one computer, no Cloudflare. Its console is at <http://127.0.0.1:7777> (admin to
 | Path | What it is |
 |---|---|
 | `plugin/` | The Claude Code plugin: manifest, hooks, skills (`connect`, `join`, `server-setup`, `revive-session`, `agent-bridge-plugin-update`), and the client runtime. |
-| `plugin/client/mcp.mjs` | MCP server each agent session runs (Claude Code and Codex). |
+| `plugin/client/mcp.mjs` | MCP server each agent session runs (Claude Code, Codex and T3 Code). |
 | `plugin/client/hook.mjs` | Hooks: deliver messages, listening/wake-up, remote approvals (Claude Code, Codex, Antigravity). |
+| `plugin/client/t3.mjs`, `t3-daemon.mjs` | T3 Code helpers and shared background daemon that keeps T3 threads online/listening and wakes them via `t3 thread send`. |
 | `plugin/client/antigravity-mcp.mjs` | Antigravity's MCP server: one for all its conversations, giving each its own session. |
 | `plugin/antigravity/` | The rules the Antigravity plugin installs. |
 | `plugin/client/broker.mjs` | Local hub (Node + SQLite) for local mode. |

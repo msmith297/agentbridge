@@ -8,8 +8,9 @@
 //   node install.mjs --local            # no hub: agents on this computer use a local broker
 //   node install.mjs --status
 //   node install.mjs --uninstall [--purge]
-//   node install.mjs --antigravity      # Google Antigravity only (leaves Claude Code and Codex alone)
-// Options: --no-claude, --no-codex, --no-antigravity, --codex-legacy (Codex via [mcp_servers] + hooks.json instead of the plugin)
+//   node install.mjs --antigravity      # Google Antigravity only (leaves Claude Code, Codex and T3 Code alone)
+//   node install.mjs --t3               # T3 Code only (configures T3's MCP server for all T3 providers)
+// Options: --no-claude, --no-codex, --no-antigravity, --no-t3, --codex-legacy (Codex via [mcp_servers] + hooks.json instead of the plugin)
 //
 // What it changes (with a backup of each file it edits):
 //   ~/.agent-bridge/app/          runtime copy of client/, core/, console/dist (stable path for configs)
@@ -22,13 +23,15 @@
 //   ~/.codex/config.toml          that marketplace + plugin enabled, features.plugin_hooks (managed block)
 //   ~/.codex/hooks.json           agent-bridge entries removed (only with --codex-legacy: three hooks)
 //   ~/.gemini/config/plugins/agent-bridge/  an Antigravity plugin: its MCP server, hooks and rules
+//   ~/.t3/userdata/settings.json  global MCP server "agent-bridge" (injected into all T3 Code providers)
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { startPairing, pollPairing } from './plugin/client/lib.mjs';
+import { startPairing, pollPairing, processAlive } from './plugin/client/lib.mjs';
+import { t3BaseDir, t3ThreadsDir, readDaemonLock, stopT3Daemon, ensureT3Daemon } from './plugin/client/t3.mjs';
 
 const REPO = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.AGENT_BRIDGE_HOME || path.join(os.homedir(), '.agent-bridge');
@@ -41,6 +44,7 @@ const CODEX_HOOKS = path.join(CODEX_HOME, 'hooks.json');
 const CODEX_MARKET = path.join(HOME, 'codex-marketplace');
 const GEMINI_CONFIG = path.join(os.homedir(), '.gemini', 'config');
 const AGY_PLUGIN = path.join(GEMINI_CONFIG, 'plugins', 'agent-bridge');
+const T3_SETTINGS = path.join(t3BaseDir(), 'userdata', 'settings.json');
 const SERVER = 'agent-bridge';
 const LEGACY = ['claude-bridge'];
 const MARK_BEGIN = '# >>> agent-bridge (managed by agent-bridge/install.mjs; edits inside are overwritten) >>>';
@@ -243,6 +247,32 @@ function antigravityPresent() {
   return fs.existsSync(GEMINI_CONFIG) || fs.existsSync('/Applications/Antigravity.app');
 }
 
+// T3 Code passes mcpServers from <T3CODE_HOME>/userdata/settings.json (Settings → MCP Servers) to
+// every provider it launches (Codex, Claude Code, Antigravity, OpenCode) along with T3CODE_THREAD_ID.
+function t3Present() {
+  return fs.existsSync(T3_SETTINGS) || fs.existsSync(path.join(t3BaseDir(), 'userdata'));
+}
+
+function configureT3(remove = false) {
+  const data = readJson(T3_SETTINGS, {});
+  data.mcpServers ||= {};
+  for (const name of [SERVER, ...LEGACY]) delete data.mcpServers[name];
+  if (!remove) {
+    data.mcpServers[SERVER] = {
+      enabled: true,
+      transport: {
+        type: 'stdio',
+        command: NODE,
+        args: [MCP_SCRIPT],
+        env: [{ name: 'AGENT_BRIDGE_LISTEN', value: 'always', sensitive: false }],
+      },
+    };
+  }
+  if (!Object.keys(data.mcpServers).length) delete data.mcpServers;
+  writeJson(T3_SETTINGS, data);
+  ok(`${remove ? 'removed' : 'registered'} MCP server "${SERVER}" in ${T3_SETTINGS}`);
+}
+
 // Antigravity gets agent-bridge as a native plugin in its global plugins folder, which it loads by
 // itself: one MCP server for all conversations (antigravity-mcp.mjs gives each its own session),
 // the hooks (hook.mjs --antigravity) and always-on rules. All generated: no backups.
@@ -435,6 +465,14 @@ function status() {
     info(`Codex MCP: ${fs.existsSync(CODEX_TOML) && fs.readFileSync(CODEX_TOML, 'utf8').includes(MARK_BEGIN) ? 'registered' : 'not registered'}`);
     info(`Codex hooks: ${JSON.stringify(readJson(CODEX_HOOKS, {}).hooks || {}).includes('agent-bridge') ? 'installed' : 'not installed'}`);
   }
+  if (t3Present()) {
+    const hasT3Mcp = Boolean(readJson(T3_SETTINGS, {}).mcpServers?.[SERVER]?.enabled);
+    const lock = readDaemonLock();
+    const daemonUp = Boolean(lock?.pid && processAlive(lock.pid));
+    let tracked = 0;
+    try { tracked = fs.readdirSync(t3ThreadsDir()).filter(f => f.endsWith('.json')).length; } catch {}
+    info(`T3 Code MCP: ${hasT3Mcp ? 'enabled' : 'not configured'}  t3-daemon: ${daemonUp ? `running (pid ${lock.pid}, ${tracked} thread(s))` : 'idle'}`);
+  }
 }
 
 // One-time device approval: show a code, wait for the operator to approve it in the console.
@@ -471,6 +509,7 @@ async function install() {
   ok(`this computer is device "${device}"`);
 
   fs.mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  stopT3Daemon();
   fs.rmSync(APP, { recursive: true, force: true });
   copyDir(path.join(REPO, 'plugin', 'client'), path.join(APP, 'client'));
   copyDir(path.join(REPO, 'plugin', 'core'), path.join(APP, 'core'));
@@ -481,18 +520,28 @@ async function install() {
   if (fs.existsSync(path.join(REPO, 'plugin', 'agent-bridge.defaults.json'))) fs.copyFileSync(path.join(REPO, 'plugin', 'agent-bridge.defaults.json'), path.join(APP, 'agent-bridge.defaults.json'));
   if (fs.existsSync(path.join(REPO, 'console', 'dist'))) copyDir(path.join(REPO, 'console', 'dist'), path.join(APP, 'console', 'dist'));
   ok(`runtime copied to ${APP}`);
+  try {
+    if (fs.readdirSync(t3ThreadsDir()).some(f => f.endsWith('.json'))) {
+      ensureT3Daemon(path.join(APP, 'client', 't3-daemon.mjs'));
+      ok('restarted t3-daemon for tracked T3 Code threads');
+    }
+  } catch { /* no tracked T3 threads yet */ }
 
   const configFile = path.join(HOME, 'config.json');
   fs.writeFileSync(configFile, JSON.stringify({ url, token: token || undefined, device, mode: local ? 'local' : undefined }, null, 2) + '\n', { mode: 0o600 });
   ok(`config written to ${configFile}`);
 
   const onlyAgy = flag('antigravity');
-  const doClaude = !onlyAgy && !flag('no-claude') && claudePresent();
-  const doCodex = !onlyAgy && !flag('no-codex') && codexPresent();
-  const doAgy = !flag('no-antigravity') && (onlyAgy || antigravityPresent());
-  if (doClaude) configureClaude(); else info('Claude Code not found (or --no-claude / --antigravity); skipped');
-  if (doCodex) configureCodex(); else info('Codex not found (or --no-codex / --antigravity); skipped');
-  if (doAgy) configureAntigravity(); else info('Antigravity not found (or --no-antigravity); skipped');
+  const onlyT3 = flag('t3');
+  const onlySubset = onlyAgy || onlyT3;
+  const doClaude = !onlySubset && !flag('no-claude') && claudePresent();
+  const doCodex = !onlySubset && !flag('no-codex') && codexPresent();
+  const doAgy = !flag('no-antigravity') && (onlyAgy || (!onlySubset && antigravityPresent()));
+  const doT3 = !flag('no-t3') && (onlyT3 || (!onlySubset && t3Present()));
+  if (doClaude) configureClaude(); else info('Claude Code not found (or skipped by flags); skipped');
+  if (doCodex) configureCodex(); else info('Codex not found (or skipped by flags); skipped');
+  if (doAgy) configureAntigravity(); else info('Antigravity not found (or skipped by flags); skipped');
+  if (doT3) configureT3(); else info('T3 Code not found (or skipped by flags); skipped');
 
   console.log('\nDone. Next:');
   if (doClaude) console.log('  • Claude Code: start new sessions (or restart the Claude app). Existing sessions keep their old setup.');
@@ -502,17 +551,22 @@ async function install() {
       : '  • Codex: restart the ChatGPT/Codex app, then approve the agent-bridge plugin\'s hooks once when Codex asks (or with /hooks).');
   }
   if (doAgy) console.log('  • Antigravity: start a new conversation (the plugin loads by itself) and allow the agent-bridge tools when it asks.');
+  if (doT3) console.log('  • T3 Code: start a new thread (or restart T3 Code if open). Every T3 provider (Codex, Claude Code, Antigravity, OpenCode) inherits agent-bridge from Settings → MCP Servers.');
   console.log('  • Try it: ask an agent to "list peers on agent-bridge".');
   console.log('  • Per-project defaults: put {"name": "planner", "listen": "always"} in <project>/.agent-bridge.json\n');
 }
 
 function uninstall() {
   console.log('\nRemoving agent-bridge\n');
+  stopT3Daemon();
   const onlyAgy = flag('antigravity');
-  if (!onlyAgy && !flag('no-claude') && claudePresent()) configureClaude(true);
-  if (!onlyAgy && !flag('no-codex') && codexPresent()) configureCodex(true);
-  if (!flag('no-antigravity') && fs.existsSync(AGY_PLUGIN)) configureAntigravity(true);
-  if (onlyAgy || flag('no-claude') || flag('no-codex') || flag('no-antigravity')) {
+  const onlyT3 = flag('t3');
+  const onlySubset = onlyAgy || onlyT3;
+  if (!onlySubset && !flag('no-claude') && claudePresent()) configureClaude(true);
+  if (!onlySubset && !flag('no-codex') && codexPresent()) configureCodex(true);
+  if (!flag('no-antigravity') && (onlyAgy || !onlySubset) && fs.existsSync(AGY_PLUGIN)) configureAntigravity(true);
+  if (!flag('no-t3') && (onlyT3 || !onlySubset) && fs.existsSync(T3_SETTINGS)) configureT3(true);
+  if (onlySubset || flag('no-claude') || flag('no-codex') || flag('no-antigravity') || flag('no-t3')) {
     info(`kept ${APP} (still used by the agent you didn't uninstall)`);
   } else {
     fs.rmSync(APP, { recursive: true, force: true });
@@ -524,7 +578,10 @@ function uninstall() {
 }
 
 if (flag('help') || flag('h')) {
-  console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 20).map(l => l.replace(/^\/\/ ?/, '')).join('\n'));
+  const lines = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1);
+  const header = [];
+  for (const l of lines) { if (!l.startsWith('//')) break; header.push(l.replace(/^\/\/ ?/, '')); }
+  console.log(header.join('\n'));
 } else if (flag('status')) status();
 else if (flag('uninstall')) uninstall();
 else await install();

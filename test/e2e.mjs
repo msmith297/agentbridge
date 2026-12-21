@@ -3,7 +3,7 @@
 //   node test/e2e.mjs                         # starts a throwaway local broker
 //   HUB_URL=http://127.0.0.1:8787 ADMIN_TOKEN=... node test/e2e.mjs   # e.g. against `wrangler dev`
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -13,6 +13,8 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Tests run inside T3 Code / Antigravity shells must not inherit the host session's thread id.
+for (const k of ['T3CODE_THREAD_ID', 'T3CODE_CLI_PATH', 'T3CODE_HOME', 'T3CODE_DESKTOP_HOST_SCOPE', 'AGENT_BRIDGE_T3_CLI', 'ANTIGRAVITY_CONVERSATION_ID']) delete process.env[k];
 const MCP = path.join(ROOT, 'plugin', 'client', 'mcp.mjs');
 const HOOK = path.join(ROOT, 'plugin', 'client', 'hook.mjs');
 const AGY_MCP = path.join(ROOT, 'plugin', 'client', 'antigravity-mcp.mjs');
@@ -73,7 +75,9 @@ function deviceEnv(device, token) {
   const claims = { email: `${device}@example.test`, 'https://api.openai.com/auth': { chatgpt_account_id: `acct-${device}`, chatgpt_plan_type: 'plus' } };
   fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.x` } }));
   const env = { ...process.env };
-  for (const k of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDE_CONFIG_DIR']) delete env[k];
+  for (const k of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDE_CONFIG_DIR',
+    'T3CODE_THREAD_ID', 'T3CODE_CLI_PATH', 'T3CODE_HOME', 'T3CODE_DESKTOP_HOST_SCOPE',
+    'AGENT_BRIDGE_T3_CLI', 'AGENT_BRIDGE_T3_REQUIRE_SERVER', 'ANTIGRAVITY_CONVERSATION_ID']) delete env[k];
   return {
     ...env, AGENT_BRIDGE_HOME: home, AGENT_BRIDGE_KEEPALIVE_MINUTES: '0.1', CLAUDE_CODE_SESSION_ID: '',
     CLAUDE_CODE_ACCOUNT_UUID: `uuid-${device}`, CLAUDE_CODE_ORGANIZATION_UUID: 'org-test', CLAUDE_CODE_USER_EMAIL: `${device}@example.test`,
@@ -1142,6 +1146,271 @@ try {
     await until(async () => !(await ours()).length, 8000);
     check('Antigravity: its conversations leave the bridge when the app closes the server', !(await ours()).length);
     await admin('POST', '/peers/purge', { names: [name1, name2].filter(Boolean) });
+  }
+
+  // T3 Code: unified identity (`t3:<T3CODE_THREAD_ID>`) across providers + persistent t3-daemon.mjs
+  // that survives Codex's idle MCP unload, guards pending human questions, and wakes via `t3 thread send`.
+  {
+    const devT3 = await admin('POST', '/devices', { name: `t3mac-${RUN}` });
+    const envT3Base = deviceEnv(`t3mac-${RUN}`, devT3.data.token);
+    const t3Dir = path.join(TMP, `t3-mock-${RUN}`);
+    fs.mkdirSync(t3Dir, { recursive: true });
+    const t3StateFile = path.join(t3Dir, 'threads.json');
+    const t3WakesFile = path.join(t3Dir, 'wakes.jsonl');
+    const mockT3 = path.join(t3Dir, 't3');
+    const t3Thread = crypto.randomUUID();
+    const t3AgyThread = crypto.randomUUID();
+    const t3ClaudeThread = crypto.randomUUID();
+    const t3IdleThread = crypto.randomUUID();
+    const writeT3State = obj => fs.writeFileSync(t3StateFile, JSON.stringify(obj, null, 2));
+    const t3State = {
+      [t3Thread]: { threadId: t3Thread, status: 'completed', runCount: 5, pendingRequestCount: 0, waitingForInput: false, archived: false, settled: false, snoozed: false },
+      [t3AgyThread]: { threadId: t3AgyThread, status: 'completed', runCount: 2, pendingRequestCount: 0, waitingForInput: false, archived: false, settled: false, snoozed: false },
+      [t3ClaudeThread]: { threadId: t3ClaudeThread, status: 'completed', runCount: 1, pendingRequestCount: 0, waitingForInput: false, archived: false, settled: false, snoozed: false },
+      [t3IdleThread]: { threadId: t3IdleThread, status: 'completed', runCount: 3, pendingRequestCount: 0, waitingForInput: false, archived: false, settled: false, snoozed: false },
+    };
+    writeT3State(t3State);
+    fs.writeFileSync(mockT3, `#!/usr/bin/env node
+const fs = require('node:fs');
+const [,, sub, act, id, ...rest] = process.argv;
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(t3StateFile)}, 'utf8'));
+if (sub === 'thread' && act === 'show') {
+  const t = state[id];
+  if (!t) { console.error('Thread ' + id + ' is no longer available.'); process.exit(1); }
+  console.log(JSON.stringify({ thread: t, messages: [], error: null }));
+  process.exit(0);
+}
+if (sub === 'thread' && act === 'send') {
+  const msg = rest[0] || '';
+  fs.appendFileSync(${JSON.stringify(t3WakesFile)}, JSON.stringify({ id, msg, leakedThreadId: process.env.T3CODE_THREAD_ID || null }) + '\\n');
+  if (state[id]) { state[id].runCount = (state[id].runCount || 0) + 1; fs.writeFileSync(${JSON.stringify(t3StateFile)}, JSON.stringify(state, null, 2)); }
+  process.exit(0);
+}
+process.exit(2);
+`, { mode: 0o755 });
+
+    const envT3 = {
+      ...envT3Base,
+      AGENT_BRIDGE_LISTEN: 'always',
+      T3CODE_THREAD_ID: t3Thread,
+      AGENT_BRIDGE_T3_CLI: mockT3,
+      AGENT_BRIDGE_T3_WAIT_SECONDS: '3',
+      AGENT_BRIDGE_T3_POLL_MS: '300',
+      AGENT_BRIDGE_T3_COOLDOWN_MS: '500',
+      AGENT_BRIDGE_T3_IDLE_EXIT_MS: '5000',
+    };
+
+    // 1. Codex inside T3 Code is immediately bound & visible on the console without Codex hooks.
+    const T1 = await agent({ env: envT3, client: 'codex-mcp-client', name: `t3codex-${RUN}` });
+    const t3Connect = await T1.call('connect', { action: 'status' });
+    const t3List = await A2.call('list_peers');
+    check('T3 Codex: bound immediately via T3CODE_THREAD_ID and visible without Codex hooks',
+      !t3Connect.includes('not linked') && !t3Connect.includes("isn't linked") && t3List.includes(`t3codex-${RUN}`) && t3List.includes('codex/t3-code'),
+      t3Connect + '\n' + t3List);
+
+    // 2. Rename & join project, then close mcp.mjs (simulating Codex 2-min idle unload).
+    const t3Name = `dreamcam-t3m-${RUN}`;
+    await T1.call('set_profile', { name: t3Name });
+    await T1.call('project', { action: 'create', project: `t3proj-${RUN}`, description: 'T3 test project' });
+    // Codex plugin session_event must NOT overwrite t3:<threadId> with Codex's UUID and must not hold Stop open.
+    const codexFakeUuid = crypto.randomUUID();
+    const stopT0 = Date.now();
+    const t3StopOut = await T1.call('session_event', { hook_event_name: 'Stop', session_id: codexFakeUuid, turn_id: 't1' });
+    check('T3 Codex: session_event Stop returns immediately and preserves t3 session_id',
+      t3StopOut === '' && Date.now() - stopT0 < 3000 && (await admin('GET', '/state')).data.peers.some(p => p.name === t3Name && p.key === `t3:${t3Thread}`),
+      t3StopOut);
+
+    // Close MCP server (simulates T3 Codex idle unload): t3-daemon keeps it online & waiting!
+    await T1.stop();
+    const stayedWaiting = await until(async () => {
+      const p = (await admin('GET', '/state')).data.peers.find(x => x.name === t3Name);
+      return p?.online && p?.waiting ? p : null;
+    }, 10_000);
+    check('T3 daemon: peer stays online and listening (waiting) after Codex closes mcp.mjs',
+      Boolean(stayedWaiting && stayedWaiting.project === `t3proj-${RUN}`), JSON.stringify(stayedWaiting));
+
+    // 3. Pending human question guard: must NOT send `t3 thread send` while pendingRequestCount > 0!
+    t3State[t3Thread].pendingRequestCount = 1;
+    t3State[t3Thread].waitingForInput = true;
+    writeT3State(t3State);
+    await B.call('send_message', { to: t3Name, message: `secret-peer-msg-${RUN}` });
+    await sleep(1200);
+    check('T3 daemon: defers wake while thread has a pending human question', !fs.existsSync(t3WakesFile));
+
+    // 4. Clear pending question -> daemon wakes via `t3 thread send` with fixed notice (no peer text leaked!) and stripped T3CODE_THREAD_ID.
+    t3State[t3Thread].pendingRequestCount = 0;
+    t3State[t3Thread].waitingForInput = false;
+    writeT3State(t3State);
+    const wokeLine = await until(() => fs.existsSync(t3WakesFile) && fs.readFileSync(t3WakesFile, 'utf8').trim(), 10_000);
+    const wokeObj = wokeLine ? JSON.parse(wokeLine.split('\n')[0]) : null;
+    const t3ListenerLog = fs.existsSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'listener.log'))
+      ? fs.readFileSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'listener.log'), 'utf8') : '';
+    check('T3 daemon: wakes idle thread via `t3 thread send` with fixed notice, stripped env, and logs to listener.log',
+      wokeObj?.id === t3Thread && wokeObj.msg.includes('check_inbox') && !wokeObj.msg.includes(`secret-peer-msg-${RUN}`) &&
+      !wokeObj.leakedThreadId && t3ListenerLog.includes('t3-daemon: woke T3 thread') &&
+      !fs.existsSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 't3-daemon.log')),
+      wokeLine + '\n' + t3ListenerLog);
+
+    // 5. Fresh mcp.mjs on the woken turn reclaims the EXACT same name, project, and unread mail!
+    const T2 = await agent({ env: envT3, client: 'codex-mcp-client', name: `fresh-fallback-${RUN}` });
+    const t2Inbox = await T2.call('check_inbox');
+    const t2Proj = await T2.call('project', { action: 'overview' });
+    check('T3 Codex: new mcp.mjs after wake keeps renamed identity, project, and receives unread mail',
+      t2Inbox.includes(`secret-peer-msg-${RUN}`) && t2Proj.includes(`t3proj-${RUN}`) && t2Proj.includes(`${t3Name} (you)`),
+      t2Inbox + '\n' + t2Proj);
+
+    // 5b. Codex session_event UserPromptSubmit + PostToolUse land on the exact same t3:<id> peer (no twin row).
+    await B.call('send_message', { to: t3Name, message: `codex-hook-mail-${RUN}` });
+    const codexPromptEv = await T2.call('session_event', { hook_event_name: 'UserPromptSubmit', session_id: codexFakeUuid, turn_id: 't2', transcript_path: '/tmp/fake.jsonl' });
+    await B.call('send_message', { to: t3Name, message: `codex-post-mail-${RUN}` });
+    const codexPostEv = await T2.call('session_event', { hook_event_name: 'PostToolUse', session_id: codexFakeUuid, turn_id: 't2' });
+    const peersAfterCodexEv = (await admin('GET', '/state')).data.peers;
+    check('T3 Codex hooks: session_event lands on the same t3 peer without creating twin rows',
+      codexPromptEv.includes(`codex-hook-mail-${RUN}`) && codexPostEv.includes(`codex-post-mail-${RUN}`) &&
+      peersAfterCodexEv.filter(p => p.key === `t3:${t3Thread}`).length === 1 &&
+      !peersAfterCodexEv.some(p => p.key === codexFakeUuid),
+      codexPromptEv + '\n' + codexPostEv);
+
+    // 6. Antigravity & Claude hooks inside T3 Code land on the same t3:<threadId> peer (no twin rows) and never hold Stop or spawn --listen.
+    const envT3Agy = { ...envT3, T3CODE_THREAD_ID: t3AgyThread };
+    const TA = await agent({ env: envT3Agy, client: 'antigravity-client', name: `t3agy-${RUN}` });
+    await B.call('send_message', { to: `t3agy-${RUN}`, message: `agy-hook-mail-${RUN}` });
+    const agyPre = await hookProc(envT3Agy, { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: 'ignored-conv-id', cwd: TMP }, ['--antigravity']).done;
+    const agyStop = await hookProc(envT3Agy, { hookEventName: 'Stop', conversationId: 'ignored-conv-id', cwd: TMP }, ['--antigravity']).done;
+    const peersAfterAgy = (await admin('GET', '/state')).data.peers;
+    check('T3 Antigravity hooks: PreInvocation delivers to same t3 peer, Stop returns {}, no standalone antigravity session file',
+      agyPre.out.includes(`agy-hook-mail-${RUN}`) && agyStop.out === '{}' &&
+      peersAfterAgy.filter(p => p.key === `t3:${t3AgyThread}`).length === 1 &&
+      !peersAfterAgy.some(p => p.key === 'ignored-conv-id') &&
+      !fs.existsSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 'antigravity', 'ignored-conv-id.json')),
+      `${agyPre.out}\n${agyStop.out}`);
+    await TA.stop();
+
+    const envT3Claude = { ...envT3, T3CODE_THREAD_ID: t3ClaudeThread, CLAUDE_CODE_SESSION_ID: 'ignored-claude-id' };
+    const TC = await agent({ env: envT3Claude, client: 'claude-code', name: `t3claude-${RUN}` });
+    await B.call('send_message', { to: `t3claude-${RUN}`, message: `claude-hook-mail-${RUN}` });
+    const claudePrompt = await hookProc(envT3Claude, { hook_event_name: 'UserPromptSubmit', session_id: 'ignored-claude-id', cwd: TMP }).done;
+    await B.call('send_message', { to: `t3claude-${RUN}`, message: `claude-post-mail-${RUN}` });
+    const claudePost = await hookProc(envT3Claude, { hook_event_name: 'PostToolUse', session_id: 'ignored-claude-id', tool_name: 'Bash', tool_input: { command: 'echo ok' }, cwd: TMP }).done;
+    const claudeListen = await hookProc(envT3Claude, { hook_event_name: 'Stop', session_id: 'ignored-claude-id', cwd: TMP }, ['--listen']).done;
+    const peersAfterClaude = (await admin('GET', '/state')).data.peers;
+    check('T3 Claude hooks: UserPromptSubmit/PostToolUse deliver to same t3 peer and --listen exits without duplicate listener',
+      claudePrompt.out.includes(`claude-hook-mail-${RUN}`) && claudePost.out.includes(`claude-post-mail-${RUN}`) &&
+      claudeListen.code === 0 &&
+      peersAfterClaude.filter(p => p.key === `t3:${t3ClaudeThread}`).length === 1 &&
+      !peersAfterClaude.some(p => p.key === 'ignored-claude-id'),
+      `${claudePrompt.out}\n${claudePost.out} / ${claudeListen.code}`);
+    await TC.stop();
+
+    // 7. Human prompt (runCount bump without wake) resets auto_rounds automatically.
+    const preRounds = await until(async () => {
+      const r = await fetch(`${HUB}/api/heartbeat`, { method: 'POST', headers: { authorization: `Bearer ${devT3.data.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ session_id: `t3:${t3Thread}` }) }).then(x => x.json());
+      return r.auto_rounds >= 1 ? r : null;
+    }, 5000);
+    t3State[t3Thread].runCount = 10;
+    writeT3State(t3State);
+    const resetOk = await until(async () => {
+      const r = await fetch(`${HUB}/api/heartbeat`, { method: 'POST', headers: { authorization: `Bearer ${devT3.data.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ session_id: `t3:${t3Thread}` }) }).then(x => x.json());
+      return r.auto_rounds === 0 ? r : null;
+    }, 8000);
+    check('T3 daemon: human turn (runCount advance) resets auto_rounds', Boolean(preRounds && resetOk), JSON.stringify({ preRounds, resetOk }));
+
+    // 8. Retiring (archiving/settling) threads cleanly unregisters them and cleans up records.
+    await T2.stop();
+    t3State[t3Thread].archived = true;
+    t3State[t3AgyThread].settled = true;
+    t3State[t3ClaudeThread].snoozed = true;
+    writeT3State(t3State);
+    const retired = await until(async () => {
+      const ps = (await admin('GET', '/state')).data.peers;
+      const p1 = ps.find(x => x.name === t3Name);
+      const p2 = ps.find(x => x.name === `t3agy-${RUN}`);
+      const p3 = ps.find(x => x.name === `t3claude-${RUN}`);
+      return (!p1?.online && !p2?.online && !p3?.online) ? { p1, p2, p3 } : null;
+    }, 10_000);
+    check('T3 daemon: archived/settled/snoozed threads unregister cleanly and go offline', Boolean(retired), JSON.stringify(retired));
+
+    // Stop main test daemon cleanly before lock-race & idle-retirement checks.
+    const stopTestDaemon = homeDir => {
+      try {
+        const lk = JSON.parse(fs.readFileSync(path.join(homeDir, 't3-daemon.lock'), 'utf8'));
+        if (lk?.pid) process.kill(lk.pid, 'SIGTERM');
+      } catch {}
+    };
+    stopTestDaemon(envT3Base.AGENT_BRIDGE_HOME);
+    await sleep(300);
+
+    // 9. Lock exclusivity: two daemons starting simultaneously -> exactly one survives and holds the lock.
+    const lockRaceHome = path.join(TMP, `t3-lockrace-${RUN}`);
+    fs.mkdirSync(lockRaceHome, { recursive: true });
+    const daemonScript = path.join(ROOT, 'plugin', 'client', 't3-daemon.mjs');
+    const raceEnv = { ...process.env, AGENT_BRIDGE_HOME: lockRaceHome, AGENT_BRIDGE_T3_IDLE_EXIT_MS: '15000' };
+    const dA = spawn(process.execPath, [daemonScript], { env: raceEnv, stdio: 'ignore' });
+    const dB = spawn(process.execPath, [daemonScript], { env: raceEnv, stdio: 'ignore' });
+    const raceExits = [];
+    dA.on('exit', c => raceExits.push({ pid: dA.pid, c }));
+    dB.on('exit', c => raceExits.push({ pid: dB.pid, c }));
+    const oneLost = await until(() => raceExits.length >= 1, 5000);
+    await sleep(300);
+    const raceLock = (() => { try { return JSON.parse(fs.readFileSync(path.join(lockRaceHome, 't3-daemon.lock'), 'utf8')); } catch { return null; } })();
+    const winnerPid = raceLock?.pid;
+    const loserPid = winnerPid === dA.pid ? dB.pid : dA.pid;
+    check('T3 daemon: exclusive lock prevents duplicate daemons on simultaneous start',
+      Boolean(oneLost && raceExits.length === 1 && raceExits[0].pid === loserPid && (winnerPid === dA.pid || winnerPid === dB.pid)),
+      JSON.stringify({ raceExits, raceLock, a: dA.pid, b: dB.pid }));
+    try { dA.kill('SIGTERM'); } catch {}
+    try { dB.kill('SIGTERM'); } catch {}
+
+    // 10. Idle retirement: untouched thread with 0 unread retires after IDLE_RETIRE_MS and returns on next turn.
+    const envT3Idle = {
+      ...envT3Base,
+      AGENT_BRIDGE_LISTEN: 'always',
+      T3CODE_THREAD_ID: t3IdleThread,
+      AGENT_BRIDGE_T3_CLI: mockT3,
+      AGENT_BRIDGE_T3_WAIT_SECONDS: '1',
+      AGENT_BRIDGE_T3_POLL_MS: '300',
+      AGENT_BRIDGE_T3_IDLE_RETIRE_MS: '1200',
+      AGENT_BRIDGE_T3_IDLE_EXIT_MS: '10000',
+    };
+    const TI1 = await agent({ env: envT3Idle, client: 'codex-mcp-client', name: `t3idle-${RUN}` });
+    await TI1.stop();
+    const idleRetired = await until(async () => {
+      const p = (await admin('GET', '/state')).data.peers.find(x => x.name === `t3idle-${RUN}`);
+      const recExists = fs.existsSync(path.join(envT3Base.AGENT_BRIDGE_HOME, 't3-threads', `${t3IdleThread}.json`));
+      return (p && !p.online && !recExists) ? p : null;
+    }, 10_000);
+    const TI2 = await agent({ env: envT3Idle, client: 'codex-mcp-client', name: `t3idle-fallback-${RUN}` });
+    const idleReturned = (await admin('GET', '/state')).data.peers.find(x => x.name === `t3idle-${RUN}`);
+    check('T3 daemon: retires idle thread with no new runs and nothing unread; next turn brings it back',
+      Boolean(idleRetired && idleReturned?.online && idleReturned.key === `t3:${t3IdleThread}`),
+      JSON.stringify({ idleRetired, idleReturned }));
+    await TI2.stop();
+    stopTestDaemon(envT3Base.AGENT_BRIDGE_HOME);
+
+    // 11. install.mjs --t3 configures <T3CODE_HOME>/userdata/settings.json preserving unrelated settings, and --uninstall cleans it up.
+    const t3FakeHome = path.join(TMP, `t3-home-${RUN}`);
+    const t3InstHome = path.join(TMP, `t3-inst-ab-${RUN}`);
+    const t3SettingsPath = path.join(t3FakeHome, 'userdata', 'settings.json');
+    fs.mkdirSync(path.dirname(t3SettingsPath), { recursive: true });
+    fs.writeFileSync(t3SettingsPath, JSON.stringify({ theme: 'dark', mcpServers: { other: { enabled: true } } }, null, 2));
+    const instEnv = { ...process.env, AGENT_BRIDGE_HOME: t3InstHome, T3CODE_HOME: t3FakeHome };
+    const instScript = path.join(ROOT, 'install.mjs');
+    const instRes = spawnSync(process.execPath, [instScript, '--t3', '--local'], { env: instEnv, encoding: 'utf8', timeout: 15_000 });
+    const afterInst = JSON.parse(fs.readFileSync(t3SettingsPath, 'utf8'));
+    const statusRes = spawnSync(process.execPath, [instScript, '--status'], { env: instEnv, encoding: 'utf8', timeout: 15_000 });
+    const uninstRes = spawnSync(process.execPath, [instScript, '--t3', '--uninstall'], { env: instEnv, encoding: 'utf8', timeout: 15_000 });
+    const afterUninst = JSON.parse(fs.readFileSync(t3SettingsPath, 'utf8'));
+    check('install.mjs --t3: registers and removes agent-bridge in T3 settings.json cleanly',
+      instRes.status === 0 && afterInst.theme === 'dark' && afterInst.mcpServers?.other?.enabled &&
+      afterInst.mcpServers?.['agent-bridge']?.enabled === true &&
+      afterInst.mcpServers?.['agent-bridge']?.transport?.args?.[0]?.endsWith('client/mcp.mjs') &&
+      statusRes.stdout.includes('T3 Code MCP: enabled') &&
+      uninstRes.status === 0 && !afterUninst.mcpServers?.['agent-bridge'] && afterUninst.mcpServers?.other?.enabled,
+      JSON.stringify({ inst: instRes.status, uninst: uninstRes.status, afterInst, afterUninst, status: statusRes.stdout }));
+
+    await admin('POST', '/peers/purge', { names: [t3Name, `t3codex-${RUN}`, `fresh-fallback-${RUN}`, `t3agy-${RUN}`, `t3claude-${RUN}`, `t3idle-${RUN}`, `t3idle-fallback-${RUN}`] });
+    await admin('POST', '/devices/revoke', { name: `t3mac-${RUN}` });
+    await admin('POST', '/devices/delete', { name: `t3mac-${RUN}` });
   }
 
   // Revocation.

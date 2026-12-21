@@ -29,6 +29,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { HOME, loadConfig, localAdminToken, createApi, takeInbox, formatMessages, parentPid, findOwner, processAlive, processStarted, PEER_NOTE, LISTEN_ALWAYS, argsFingerprint, resumeNote, capMessage, crumb, awaitingNote } from './lib.mjs';
+import { t3ThreadId, t3SessionId, consumeT3Woke } from './t3.mjs';
 
 
 crumb(`start ${process.argv.slice(2).join(' ') || '-'} node ${process.version}`);
@@ -36,6 +37,7 @@ crumb(`start ${process.argv.slice(2).join(' ') || '-'} node ${process.version}`)
 const KEEPALIVE_MS = Number(process.env.AGENT_BRIDGE_KEEPALIVE_MINUTES || 30) * 60_000;
 const LISTENER = process.argv.includes('--listen');
 const AGY = process.argv.includes('--antigravity');
+const T3_THREAD_ID = t3ThreadId();
 const STARTUP_GRACE_MS = Number(process.env.AGENT_BRIDGE_STARTUP_GRACE_MS ?? 90_000); // see the 409 handling
 const QUIET_LIMIT_MS = 24 * 3_600_000; // a session silent this long (agent process still there) is given up
 const KEEP_AWAKE_MS = Number(process.env.AGENT_BRIDGE_KEEP_AWAKE_MS ?? 25 * 60_000); // under the app's 30-minute idle timeout
@@ -92,6 +94,11 @@ function antigravityInput(input) {
   }
   input.antigravity_event = input.hookEventName;
   input.hook_event_name = input.hookEventName === 'PreInvocation' ? (input.invocationNum ? 'PostToolUse' : 'UserPromptSubmit') : input.hookEventName;
+  // Inside T3 Code, mcp.mjs runs per-thread (not standalone antigravity-mcp.mjs) and keys by T3CODE_THREAD_ID.
+  if (T3_THREAD_ID) {
+    input.session_id = t3SessionId(T3_THREAD_ID);
+    return;
+  }
   if (!input.session_id || LISTENER) return;
   // Tell antigravity-mcp.mjs (the app's one MCP server) this conversation exists, where it works, and
   // which app process runs it, so it puts the conversation on the bridge before its first tool call.
@@ -494,9 +501,11 @@ async function listen(input, who) {
 try {
   const input = await readStdin();
   if (AGY) antigravityInput(input);
-  crumb(`${input.hook_event_name || '?'} fields: ${Object.keys(input).join(',')}${input.turn_id ? ' (codex)' : ''}`);
-  // Codex builds name the conversation differently; take whichever id they send.
-  input.session_id ||= input.thread_id || input.conversation_id || input.sessionId || input.threadId || input.conversationId;
+  crumb(`${input.hook_event_name || '?'} fields: ${Object.keys(input).join(',')}${input.turn_id ? ' (codex)' : ''}${T3_THREAD_ID ? ' (t3)' : ''}`);
+  // Under T3 Code, all providers share the stable `t3:<threadId>` session identity managed by mcp.mjs
+  // and t3-daemon.mjs. Otherwise take whichever conversation id the host sends.
+  if (T3_THREAD_ID) input.session_id = t3SessionId(T3_THREAD_ID);
+  else input.session_id ||= input.thread_id || input.conversation_id || input.sessionId || input.threadId || input.conversationId;
   if (!input.session_id) {
     trace('-', `${input.hook_event_name || 'hook'} without a session id; fields: ${Object.keys(input).join(', ') || '(none)'}`);
     if (AGY) await emit({});
@@ -505,6 +514,8 @@ try {
   const who = { session_id: input.session_id };
 
   if (LISTENER) {
+    // Under T3 Code, t3-daemon.mjs handles background listening and waking via `t3 thread send`.
+    if (T3_THREAD_ID) process.exit(0);
     if (input.hook_event_name === 'Stop' || input.hook_event_name === 'SessionStart') await listen(input, who);
     process.exit(0);
   }
@@ -513,11 +524,13 @@ try {
     case 'UserPromptSubmit': {
       fs.rmSync(lockFile(input.session_id), { force: true }); // retire this session's background listener
       // A wake-up hands mail over first; any other prompt comes from the user, who is here now.
-      const woke = fs.existsSync(handedFile(input.session_id));
+      const wokeByT3 = T3_THREAD_ID ? consumeT3Woke(T3_THREAD_ID) : false;
+      const woke = wokeByT3 || fs.existsSync(handedFile(input.session_id));
+      if (wokeByT3) markWoken(input.session_id);
       if (!woke) fs.rmSync(wokenFile(input.session_id), { force: true });
       await confirmHanded(who, input.session_id);
       const st = await status(input, { state: 'thinking', detail: woke ? 'handling agent-bridge messages' : 'working on a request' });
-      await api('POST', '/rounds', { ...who, reset: true });
+      if (!wokeByT3) await api('POST', '/rounds', { ...who, reset: true });
       const msgs = await takeInbox(api, who);
       // Listening can be switched on from the console mid-session; tell the agent its current state.
       const listening = st.listen_until >= LISTEN_ALWAYS ? 'always-listening'
@@ -579,8 +592,9 @@ try {
       // Only mail addressed to the agent resumes it; FYI group mail waits for its next active moment.
       let msgs = (st.urgent ?? st.unread) ? await takeInbox(api, who) : [];
       // Codex (and the agy CLI) hold the turn open while listening. Claude Code listens in the background
-      // (--listen), and so does the Antigravity app.
-      const holds = Boolean(input.turn_id) || (AGY && !msgs.length && listening() && !antigravityListen(input));
+      // (--listen), and so does the Antigravity app. Under T3 Code, t3-daemon.mjs owns idle listening &
+      // waking via `t3 thread send`, so Stop never holds the turn open.
+      const holds = !T3_THREAD_ID && (Boolean(input.turn_id) || (AGY && !msgs.length && listening() && !antigravityListen(input)));
       if (!holds) {
         if (!msgs.length) break;
         markWoken(input.session_id);
