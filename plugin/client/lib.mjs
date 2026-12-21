@@ -131,7 +131,7 @@ export async function parseHubResponse(res) {
 export async function takeInbox(api, who, waitSeconds = 0, { ack = true, leaseSeconds } = {}) {
   const { messages } = await api('POST', '/inbox', { ...who, wait_seconds: waitSeconds, lease_seconds: leaseSeconds }, (waitSeconds + 20) * 1000);
   if (messages.length) {
-    await saveAttachments(api.cfg, who, messages);
+    await saveAttachments(api.cfg, who, messages, api.signal);
     if (ack) await api('POST', '/ack', { ...who, ids: messages.map(m => m.id) });
   }
   return messages;
@@ -142,7 +142,7 @@ const INBOX_KEEP_MS = 14 * 24 * 3600_000;
 
 // Download each message's attachments to ~/.agent-bridge/inbox/<message id>/<name>; sets
 // local_path (or error) on each attachment so the agent can open the files.
-export async function saveAttachments(cfg, who, messages) {
+export async function saveAttachments(cfg, who, messages, signal) {
   if (!messages.some(m => m.attachments?.length)) return messages;
   pruneInbox();
   for (const m of messages) {
@@ -161,13 +161,14 @@ export async function saveAttachments(cfg, who, messages) {
         const q = new URLSearchParams({ attachment: a.id, ...(who.id ? { id: who.id } : { session_id: who.session_id }) });
         const res = await fetch(`${cfg.url}/api/attachments/download?${q}`, {
           headers: { authorization: `Bearer ${cfg.token}`, 'x-agent-device': cfg.device },
-          signal: AbortSignal.timeout(120_000),
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
           redirect: 'manual', // never save a login page as the file
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
         a.local_path = file;
       } catch (err) {
+        signal?.throwIfAborted();
         a.error = err.message;
       }
     }

@@ -54,7 +54,7 @@ const HOOK_EVENTS = [
   { event: 'PostToolUse', timeout: 15, matcher: '*' },
 ];
 // Claude Code listens with a background hook that wakes the agent (asyncRewake), so its turns
-// end normally. Codex has no such hook: its Stop hook holds the turn open while listening.
+// end normally. The Codex plugin queues idle turns from its MCP server. Only legacy hooks wait in Stop.
 const claudeStop = () => [
   { type: 'command', command: HOOK_COMMAND, timeout: 30 },
   { type: 'command', command: `${HOOK_COMMAND} --listen`, async: true, asyncRewake: true, rewakeMessage: 'agent-bridge:', timeout: 604800 },
@@ -190,6 +190,7 @@ function codexPresent() {
 // type mcp_tool, calling the MCP server that serves the chat, with its session id) but not
 // ~/.codex/hooks.json. --codex-legacy keeps the older [mcp_servers] + hooks.json setup (Codex CLI).
 function writeCodexPlugin() {
+  const cli = findCodexCli();
   const plugin = path.join(CODEX_MARKET, 'plugins', SERVER);
   // Generated files (no backups: Codex copies the plugin folder into its cache).
   const writeJson = (file, data) => {
@@ -234,12 +235,13 @@ function writeCodexPlugin() {
       SessionStart: [hook('SessionStart', 30)],
       UserPromptSubmit: [hook('UserPromptSubmit', 30)],
       PostToolUse: [hook('PostToolUse', 30, '*')],
-      Stop: [hook('Stop', 7300)],
+      Stop: [hook('Stop', 10)],
     } },
   });
   writeJson(path.join(plugin, '.mcp.json'), { mcpServers: { [SERVER]: {
     command: NODE, args: [MCP_SCRIPT], enabled: true,
-    startup_timeout_sec: 20, tool_timeout_sec: 7300, default_tools_approval_mode: 'approve',
+    env: { CODEX_HOME, ...(cli ? { AGENT_BRIDGE_CODEX_CLI: cli } : {}) },
+    startup_timeout_sec: 20, tool_timeout_sec: 360, default_tools_approval_mode: 'approve',
   } } });
 }
 
@@ -315,9 +317,21 @@ function configureAntigravity(remove = false) {
 // The Codex CLI (it comes with the ChatGPT app): registering a marketplace doesn't install the plugin;
 // `codex plugin add` does (and remove + add refreshes Codex's cached copy after an update).
 function findCodexCli() {
-  const tries = [process.env.CODEX_CLI_PATH, 'codex'];
+  const tries = [process.env.CODEX_CLI_PATH, process.env.CODEX_APP_RUNTIME_CLI_PATH, 'codex'];
   if (process.platform === 'darwin') {
     tries.push('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex', '/Applications/Codex.app/Contents/Resources/codex');
+  }
+  if (process.platform === 'win32') {
+    // Microsoft Store (MSIX) Codex Desktop app (newest wins).
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    try {
+      const store = fs.readdirSync(path.join(pf, 'WindowsApps'))
+        .filter(d => d.startsWith('OpenAI.Codex_'))
+        .map(d => path.join(pf, 'WindowsApps', d, 'app', 'resources', 'codex.exe'))
+        .filter(f => fs.existsSync(f))
+        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+      tries.push(...store);
+    } catch { /* not readable or not installed */ }
   }
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
     // The Codex app keeps its CLI in %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe (newest wins).

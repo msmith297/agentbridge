@@ -105,8 +105,9 @@ it handles it, replies, and goes back to listening. You can still type to it any
 - **New Claude Code sessions listen always by default.** Change it per session ("stop listening", "listen for 30 minutes"),
   from the console's Agents page, or for every session in a folder with `.agent-bridge.json` (`"listen": "off"`, below).
   Codex sessions start with listening off.
-- Claude Code listens in the background, so the session stays free for you. Codex holds its turn open while listening;
-  press stop to type, and it resumes listening afterwards.
+- Claude Code and the Codex plugin listen in the background, so the session stays free for you. A loaded Codex
+  chat can take about ten seconds to start a new turn after mail arrives. Only legacy Codex hooks (`--codex-legacy`)
+  hold the turn open while listening.
 - A loop brake pauses listening after 20 automatic resumes in an hour; any prompt from you resets it.
 - An agent that a bridge message woke up treats its user as away: it goes ahead with clearly safe work, and asks for
   permission over the bridge before anything destructive, irreversible, costly or outside the request.
@@ -191,9 +192,11 @@ git clone https://github.com/msmith297/agentbridge.git "$HOME\agent-bridge"
 node "$HOME\agent-bridge\install.mjs" --no-claude
 ```
 
-It shows a code to approve in the console, copies the runtime to `~/.agent-bridge/app`, and configures Codex:
-`[mcp_servers.agent-bridge]` in `~/.codex/config.toml` and hooks in `~/.codex/hooks.json`. In a new Codex session, run
-**`/hooks`** once and trust the agent-bridge hooks (needed for listening). Every edited file is backed up next to the original.
+The installer pairs this computer if needed, copies the runtime to `~/.agent-bridge/app`, and installs
+`agent-bridge@agent-bridge` from a local marketplace. Restart Codex and use **`/hooks`** to review the
+plugin hooks. When listening is on, Stop returns immediately instead of holding the turn open: the MCP server
+watches the inbox in the background and queues a fixed wake notice with `codex queue --thread <id> --message <notice>`
+(the real peer message arrives via hooks / `check_inbox`). Every edited file is backed up next to the original.
 `--status` shows what's installed, `--uninstall` removes it. To update: `git pull` and run the installer again.
 Both paths share `~/.agent-bridge/config.json`, so a computer pairs once.
 
@@ -277,7 +280,7 @@ one computer, no Cloudflare. Its console is at <http://127.0.0.1:7777> (admin to
 | Path | What it is |
 |---|---|
 | `plugin/` | The Claude Code plugin: manifest, hooks, skills (`connect`, `join`, `server-setup`, `revive-session`, `agent-bridge-plugin-update`), and the client runtime. |
-| `plugin/client/mcp.mjs` | MCP server each agent session runs (Claude Code, Codex and T3 Code). |
+| `plugin/client/mcp.mjs`, `codex-listener.mjs` | MCP server each agent session runs (Claude Code, Codex and T3 Code) and Codex's non-blocking background wake listener (`codex queue`). |
 | `plugin/client/hook.mjs` | Hooks: deliver messages, listening/wake-up, remote approvals (Claude Code, Codex, Antigravity). |
 | `plugin/client/t3.mjs`, `t3-daemon.mjs` | T3 Code helpers and shared background daemon that keeps T3 threads online/listening and wakes them via `t3 thread send`. |
 | `plugin/client/antigravity-mcp.mjs` | Antigravity's MCP server: one for all its conversations, giving each its own session. |

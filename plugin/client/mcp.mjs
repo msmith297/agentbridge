@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { codexListener } from './codex-listener.mjs';
 import {
   HOME, LISTEN_ALWAYS, loadConfig, saveConfig, startPairing, pollPairing, localAdminToken, createApi, takeInbox,
   formatMessages, slug, processCommand, ago, CLIENT_VERSION, parseHubResponse, detectAccount, argsFingerprint,
@@ -27,12 +28,12 @@ import {
 } from './t3.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-// Codex plugin: longest a turn end is held open while listening before a short "still listening" turn.
-const KEEPALIVE_MS = Number(process.env.AGENT_BRIDGE_KEEPALIVE_MINUTES || 30) * 60_000;
 const VERSION = '0.2.0';
 const cfg = loadConfig();
 const api = createApi(cfg);
 const PEER_ID = crypto.randomUUID();
+const listener = codexListener(cfg, PEER_ID);
+let continuedTurn;
 const T3_THREAD_ID = t3ThreadId();
 // Claude Code passes its session id; Codex sessions are bound later by hooks. (Only trusted for
 // Claude: a Codex agent started from inside a Claude session inherits the variable.)
@@ -234,7 +235,7 @@ async function withHub(fn) {
 }
 
 function listenDescription() {
-  if (listenUntil >= LISTEN_ALWAYS) return 'You are in always-listening mode: when you end a turn, the session waits for peer messages and resumes you when one arrives.';
+  if (listenUntil >= LISTEN_ALWAYS) return 'You are in always-listening mode: peer messages can start a new turn while the session is loaded.';
   if (listenUntil > Date.now()) return `You are listening until ${new Date(listenUntil).toLocaleTimeString()}: peer messages that arrive after your turn ends will resume you.`;
   return 'You are not listening: peer messages reach you only while you are working or when you call check_inbox.';
 }
@@ -631,16 +632,20 @@ const TOOLS = {
         transcript_path: { type: ['string', 'null'] },
       },
     },
-    run: async ({ hook_event_name: event, session_id, transcript_path }) => {
+    run: async ({ hook_event_name: event, session_id, transcript_path, turn_id }) => {
       if (!T3_THREAD_ID && (!session_id || String(session_id).startsWith('${'))) return '';
-      if (!connected) await connect().catch(() => {});
-      if (!connected) return '';
       let who;
       let st;
+      let automatic = false;
+      const hookApi = createApi(cfg, AbortSignal.timeout(5000));
       if (T3_THREAD_ID) {
         // Under T3 Code, identity is already fixed to `t3:<threadId>`: never relink to Codex's UUID.
+        if (!connected) {
+          connect().catch(() => {});
+          return '';
+        }
         who = { session_id: SESSION_ID };
-        st = await api('POST', '/heartbeat', { id: PEER_ID });
+        st = await hookApi('POST', '/heartbeat', { id: PEER_ID });
         absorb(st);
       } else {
         who = { session_id: String(session_id) };
@@ -659,60 +664,64 @@ const TOOLS = {
           crumb(`session_event ${event} session ${who.session_id} ${thread ?? 'no prompt yet'} linked ${linkedSession ?? '-'}`);
           if (thread !== 'chat') return '';
         }
-        st = await api('POST', '/link', { id: PEER_ID, ...who });
+        automatic = event === 'UserPromptSubmit' && listener.beginTurn(who.session_id);
+        // A shared reconnect can outlast a hook. Let the next event link the chat.
+        if (!connected) {
+          connect().catch(() => {});
+          return '';
+        }
+        st = await hookApi('POST', '/link', { id: PEER_ID, ...who });
         absorb(st);
         linkedSession = who.session_id;
       }
       const out = obj => JSON.stringify(obj);
       if (event === 'UserPromptSubmit') {
-        await api('POST', '/heartbeat', { ...who, activity: { state: 'thinking', detail: 'working on a request' } }).catch(() => {});
+        await hookApi('POST', '/heartbeat', { ...who, activity: { state: 'thinking', detail: 'working on a request' } }).catch(() => {});
         const wokenByT3 = T3_THREAD_ID ? consumeT3Woke(T3_THREAD_ID) : false;
-        if (!wokenByT3) await api('POST', '/rounds', { ...who, reset: true });
-        const msgs = await takeInbox(api, who);
+        // Codex sends UserPromptSubmit again for a Stop continuation. Only a real
+        // new user turn should reset the hub's automatic-resume limit.
+        if (automatic) await hookApi('POST', '/rounds', who);
+        else if (!wokenByT3 && (!turn_id || turn_id !== continuedTurn)) await hookApi('POST', '/rounds', { ...who, reset: true });
+        continuedTurn = null;
+        const msgs = await takeInbox(hookApi, who);
         const listening = st.listen_until >= LISTEN_ALWAYS ? 'always-listening'
           : st.listen_until > Date.now() ? `listening until ${new Date(st.listen_until).toLocaleTimeString()}` : '';
         const parts = [];
-        if (listening) parts.push(`agent-bridge status: you are ${whoAmI()}, ${listening}: ${T3_THREAD_ID ? 'after this turn ends, peer messages wake this T3 thread automatically.' : 'after this turn ends, the turn stays open for peer messages.'}`);
+        if (listening) parts.push(`agent-bridge status: you are ${whoAmI()}, ${listening}: ${T3_THREAD_ID ? 'after this turn ends, peer messages wake this T3 thread automatically.' : 'new mail can start another turn while this chat is loaded.'}`);
         if (msgs.length) parts.push(`Unread agent-bridge messages (${PEER_NOTE}):\n\n${formatMessages(msgs)}`);
         return parts.length ? out({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: parts.join('\n\n') } }) : '';
       }
       if (event === 'PostToolUse') {
         const parts = [];
-        const msgs = st.unread ? await takeInbox(api, who) : [];
+        const msgs = st.unread ? await takeInbox(hookApi, who) : [];
         if (msgs.length) {
           parts.push(`New agent-bridge messages arrived while you were working (${PEER_NOTE}):\n\n${formatMessages(msgs)}\n\n` +
             'If one asks for something that will take a while, send a one-line reply now saying you have seen it and when you will get to it.');
         }
-        const waiting = st.awaiting_reply ? (await api('POST', '/awaiting', { ...who, stage: 1 })).messages : [];
+        // A failed reminder must not discard mail we've already acknowledged.
+        const waiting = st.awaiting_reply ? (await hookApi('POST', '/awaiting', { ...who, stage: 1 }).catch(() => ({ messages: [] }))).messages : [];
         if (waiting.length) parts.push(awaitingNote(waiting, 1));
         return parts.length ? out({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: parts.join('\n\n') } }) : '';
       }
       if (event === 'Stop') {
-        await api('POST', '/heartbeat', { ...who, activity: { state: 'idle', detail: 'finished its turn' } }).catch(() => {});
+        await hookApi('POST', '/heartbeat', { ...who, activity: { state: 'idle', detail: 'finished its turn' } }).catch(() => {});
         // The operator asked something and got no answer: one more turn to confirm in a line.
-        const unanswered = st.awaiting_reply ? (await api('POST', '/awaiting', { ...who, stage: 2 })).messages : [];
-        if (unanswered.length) return out({ decision: 'block', reason: awaitingNote(unanswered, 2) });
-        const listening = () => st.listen_until > Date.now();
-        if (st.auto_rounds >= st.max_auto_rounds) return st.unread || listening() ? out({ systemMessage: capMessage(st) }) : '';
-        // Only mail addressed to the agent resumes it; while listening, hold the turn open for it.
-        let msgs = (st.urgent ?? st.unread) ? await takeInbox(api, who) : [];
-        // Under T3 Code, t3-daemon.mjs owns idle listening & waking via `t3 thread send`: never hold Stop open.
-        if (T3_THREAD_ID && !msgs.length) return '';
-        const deadline = Math.min(st.listen_until, Date.now() + KEEPALIVE_MS);
-        while (!msgs.length && listening()) {
-          const remaining = Math.floor((deadline - Date.now()) / 1000);
-          if (remaining <= 0) break;
-          try {
-            msgs = await takeInbox(api, who, Math.min(remaining, 300));
-          } catch {
-            await new Promise(r => setTimeout(r, 3000)); // hub restarting or network blip
-          }
+        const unanswered = st.awaiting_reply ? (await hookApi('POST', '/awaiting', { ...who, stage: 2 }).catch(() => ({ messages: [] }))).messages : [];
+        if (unanswered.length) {
+          continuedTurn = turn_id;
+          return out({ decision: 'block', reason: awaitingNote(unanswered, 2) });
         }
+        if (st.auto_rounds >= st.max_auto_rounds) return st.unread || st.listen_until > Date.now() ? out({ systemMessage: capMessage(st) }) : '';
+        // Finish immediately if there's no urgent mail. Under T3 Code, t3-daemon.mjs owns idle wakes;
+        // in standalone Codex Desktop, codexListener polls in the background and wakes via `codex queue`.
+        const msgs = (st.urgent ?? st.unread) ? await takeInbox(hookApi, who, 0, { ack: false }) : [];
         if (!msgs.length) {
-          return listening() ? out({ decision: 'block', reason: `agent-bridge keepalive: no messages in the last ${Math.round(KEEPALIVE_MS / 60_000)} minutes and you are still listening. ` +
-            'Nothing to do: reply with just "Still listening." and end your turn without calling any tools.' }) : '';
+          if (!T3_THREAD_ID) listener.start(who.session_id, st);
+          return '';
         }
-        const after = await api('POST', '/rounds', who);
+        const after = await hookApi('POST', '/rounds', who);
+        await hookApi('POST', '/ack', { ...who, ids: msgs.map(m => m.id) });
+        continuedTurn = turn_id;
         return out({ decision: 'block', reason: `New agent-bridge messages (${PEER_NOTE}):\n\n${formatMessages(msgs)}\n\n${resumeNote(st, after, msgs)}` });
       }
       return ''; // SessionStart and others: linking was all
@@ -793,12 +802,16 @@ async function handle({ id, method, params }) {
       if (!tool) return write({ id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
       // Codex apps can run many chats in one process: until the hub knows this server's chat, report
       // each call (tool + argument fingerprint) so the hook that runs after it can link the two.
-      if (kind === 'codex' && !T3_THREAD_ID && !bound && connected) {
+      if (kind === 'codex' && !T3_THREAD_ID && !bound && connected && params.name !== 'session_event') {
         await api('POST', '/heartbeat', { id: PEER_ID, tool: params.name, tool_args: argsFingerprint(params.arguments) }).then(absorb, () => {});
       }
       try {
         return write({ id, result: { content: [{ type: 'text', text: await tool.run(params.arguments || {}) }] } });
       } catch (err) {
+        if (params.name === 'session_event') {
+          crumb(`Codex hook ${params.arguments?.hook_event_name} skipped: ${err.message}`);
+          return write({ id, result: { content: [{ type: 'text', text: '' }] } });
+        }
         return write({ id, result: { content: [{ type: 'text', text: `agent-bridge error: ${err.message}` }], isError: true } });
       }
     }
@@ -816,6 +829,7 @@ rl.on('line', line => {
   handle(msg).catch(err => msg.id !== undefined && write({ id: msg.id, error: { code: -32603, message: err.message } }));
 });
 rl.on('close', async () => {
+  listener.cancel();
   // Under T3 Code, provider runtimes (especially Codex with thread_unload_delay_secs=0) close the
   // MCP server between idle turns; t3-daemon.mjs owns presence and unregisters when the thread
   // actually closes, archives, settles, or T3 Code exits.
@@ -831,6 +845,7 @@ setInterval(heartbeat, 30_000).unref();
 const PARENT = process.ppid;
 if (process.platform !== 'win32') setInterval(() => {
   if (process.ppid !== PARENT) {
+    listener.cancel();
     log('parent process exited; shutting down');
     (connected && !T3_THREAD_ID ? api('POST', '/unregister', { id: PEER_ID }, 2000).catch(() => {}) : Promise.resolve()).finally(() => process.exit(0));
   }

@@ -1009,8 +1009,11 @@ try {
   check('Codex app: code-mode calls (exec) link the chat too', linked2.name === `chat2-${RUN}`, JSON.stringify(linked2));
 
   // Codex plugin: its hooks (type mcp_tool) call session_event on the exact server serving the chat.
-  const C4 = await agent({ env: envC, client: 'codex-mcp-client', name: `chat4-${RUN}` });
-  const s4 = `codexchat4-${RUN}`;
+  // Stand in for `codex queue` with `node queue` in our isolated cwd. Never queue into a real chat.
+  const wakes = path.join(TMP, 'wakes.jsonl');
+  fs.writeFileSync(path.join(TMP, 'queue'), `require('node:fs').appendFileSync('wakes.jsonl', JSON.stringify(process.argv.slice(2)) + '\\n');`);
+  const C4 = await agent({ env: { ...envC, AGENT_BRIDGE_CODEX_CLI: process.execPath }, client: 'codex-mcp-client', name: `chat4-${RUN}` });
+  const s4 = crypto.randomUUID();
   check('session_event is listed for Codex only', (await C4.tools()).includes('session_event') && !(await A2.tools()).includes('session_event')
     && (await A2.call('session_event', { hook_event_name: 'Stop', session_id: 'x' })).includes('Unknown tool'));
   await C4.call('session_event', { hook_event_name: 'Stop', session_id: `helper-${RUN}`, turn_id: 'h1' });
@@ -1029,6 +1032,34 @@ try {
   await B.call('send_message', { to: `chat4-${RUN}`, message: 'wake the plugin chat' });
   const stop4 = JSON.parse(await C4.call('session_event', { hook_event_name: 'Stop', session_id: s4, turn_id: 't1' }) || '{}');
   check('Codex plugin: a turn end resumes the agent for its mail', stop4.decision === 'block' && stop4.reason.includes('wake the plugin chat'), JSON.stringify(stop4).slice(0, 300));
+  // Codex runs Stop synchronously. Even an always-listening session must be able to finish.
+  await C4.call('listen', { always: true });
+  const idleStart = Date.now();
+  const idle = await C4.call('session_event', { hook_event_name: 'Stop', session_id: s4, turn_id: 't2' });
+  check('Codex plugin: an empty Stop returns promptly without a keepalive', idle === '' && Date.now() - idleStart < 4000, idle);
+  await B.call('send_message', { to: `chat4-${RUN}`, message: 'queued while idle' });
+  const queued = await until(() => fs.existsSync(wakes) && fs.readFileSync(wakes, 'utf8').trim());
+  const argv = queued ? JSON.parse(queued.split('\n')[0]) : [];
+  check('Codex plugin: background wake targets this thread without exposing peer text as user input',
+    argv[0] === '--thread' && argv[1] === s4 && argv[2] === '--message' && argv[3].includes('agent-bridge') && !queued.includes('queued while idle'), queued);
+  await B.call('send_message', { to: `chat4-${RUN}`, message: 'second idle message' });
+  const next = await C4.call('session_event', { hook_event_name: 'UserPromptSubmit', session_id: s4, turn_id: 't3', transcript_path: tp4 });
+  check('Codex plugin: the next prompt gets idle mail', next.includes('queued while idle') && next.includes('second idle message') && !next.includes('turn stays open'), next);
+  check('Codex plugin: a queued turn counts toward the auto-resume cap', (await (await hb(s4)).json()).auto_rounds === 1);
+  await C4.call('listen', { minutes: 15 });
+  const timed = await C4.call('session_event', { hook_event_name: 'Stop', session_id: s4, turn_id: 't3' });
+  check('Codex plugin: timed listening finishes without a keepalive too', timed === '', timed);
+  await C4.call('session_event', { hook_event_name: 'UserPromptSubmit', session_id: s4, turn_id: 't4', transcript_path: tp4 });
+  await B.call('send_message', { to: `chat4-${RUN}`, message: 'during active turn' });
+  const during = await C4.call('session_event', { hook_event_name: 'PostToolUse', session_id: s4, turn_id: 't4' });
+  check('Codex plugin: a new prompt retires the listener and active mail still arrives', during.includes('during active turn') &&
+    fs.existsSync(wakes) && fs.readFileSync(wakes, 'utf8').trim() === queued, during);
+  await C4.call('session_event', { hook_event_name: 'Stop', session_id: s4, turn_id: 't4' });
+  await C4.call('listen', { minutes: 0 });
+  await B.call('send_message', { to: `chat4-${RUN}`, message: 'after listening stopped' });
+  await sleep(300);
+  check('Codex plugin: switching off during a poll leaves mail unread without another wake',
+    (await (await hb(s4)).json()).unread === 1 && fs.existsSync(wakes) && fs.readFileSync(wakes, 'utf8').trim() === queued);
   await C4.stop();
   await admin('POST', '/peers/purge', { names: [`chat4-${RUN}`] });
 
